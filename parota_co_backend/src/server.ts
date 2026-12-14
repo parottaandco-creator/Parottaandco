@@ -9,6 +9,7 @@ import type { Client } from '@libsql/client';
 
 import {
   commitSnapshotTransactional,
+  getMutationStatus,
   migrateOnceIfEmpty,
   readFullSnapshot,
   type PosSnapshotPayload,
@@ -229,12 +230,39 @@ export function createPosServer(options: {
     }
   });
 
+  // Check whether a clientMutationId was already committed (used for timeout recovery)
+  app.get('/api/sync/mutation-status/:clientMutationId', requireAuth, async (req, res) => {
+    const clientMutationId = String(req.params.clientMutationId ?? '').trim();
+    if (!clientMutationId) {
+      res.status(400).json({ error: 'Missing clientMutationId.' });
+      return;
+    }
+    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+    const businessId = authUser?.businessId ?? 'parota_co_main';
+    try {
+      const status = await getMutationStatus(db, clientMutationId, businessId);
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to check mutation status.',
+      });
+    }
+  });
+
   // Transactional commit with optimistic revision & stock conflict validation
   app.post('/api/sync/commit', requireAuth, async (req, res) => {
     const nextSnapshot = req.body?.snapshot as PosSnapshotPayload | undefined;
     const expectedBaseRevision = Number(req.body?.expectedBaseRevision ?? 0);
     const stockDeltas = (req.body?.stockDeltas ?? {}) as Record<string, number>;
     const deviceId = req.body?.deviceId ? String(req.body.deviceId) : undefined;
+    const clientMutationId = req.body?.clientMutationId
+      ? String(req.body.clientMutationId).trim()
+      : undefined;
+    const mutationType = req.body?.mutationType
+      ? String(req.body.mutationType).trim()
+      : undefined;
+    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+    const businessId = authUser?.businessId ?? 'parota_co_main';
 
     if (!nextSnapshot) {
       res.status(400).json({ error: 'Missing snapshot payload.' });
@@ -246,6 +274,7 @@ export function createPosServer(options: {
       nextSnapshot,
       expectedBaseRevision,
       stockDeltas,
+      { clientMutationId, deviceId, businessId, mutationType },
     );
 
     if (!result.ok) {
@@ -253,8 +282,10 @@ export function createPosServer(options: {
       return;
     }
 
-    // Broadcast ONLY after Turso/SQLite transaction commits
-    broadcastRevision(result.revision, deviceId);
+    // Broadcast ONLY after a fresh Turso/SQLite transaction commits (skip duplicate acks)
+    if (!result.deduplicated) {
+      broadcastRevision(result.revision, deviceId);
+    }
     res.json(result);
   });
 

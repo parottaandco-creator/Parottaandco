@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 import { WebSocket } from 'ws';
 
-import { createTursoClient, runMigrations } from '../db.js';
+import { createTursoClient, getAppliedMigrations, runMigrations } from '../db.js';
 import { createPosServer } from '../server.js';
-import type { PosSnapshotPayload } from '../sync-store.js';
+import { commitSnapshotTransactional, type PosSnapshotPayload } from '../sync-store.js';
 
 const testDbPath = path.resolve('./test_two_device_parota.db');
 
@@ -257,9 +258,230 @@ async function run() {
     const syncReq = await waitForWsMessage(wsBReconn, (m) => m.type === 'SYNC_REQUIRED');
     assert.equal(syncReq.revision, 3);
 
+    // 10. Idempotent commit with clientMutationId: duplicate request returns original revision and does not double-deduct stock
+    const idemSnap = structuredClone(snapAJson.snapshot);
+    idemSnap.revision = 4;
+    idemSnap.products[0].stockQuantity = 0; // deducts remaining 1 unit
+    const mutId = 'mut-deviceA-rev3-1';
+    const commit4First = await fetch(`${baseUrl}/api/sync/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        snapshot: idemSnap,
+        expectedBaseRevision: 3,
+        stockDeltas: { 'prod-1': 1 },
+        deviceId: 'deviceA',
+        clientMutationId: mutId,
+      }),
+    });
+    assert.equal(commit4First.status, 200);
+    const commit4FirstJson = (await commit4First.json()) as {
+      ok: boolean;
+      revision: number;
+      deduplicated?: boolean;
+    };
+    assert.equal(commit4FirstJson.ok, true);
+    assert.equal(commit4FirstJson.revision, 4);
+    assert.equal(commit4FirstJson.deduplicated, undefined);
+
+    // Duplicate retry with same clientMutationId (even with same expectedBaseRevision: 3 & stockDeltas: 1)
+    const commit4Dup = await fetch(`${baseUrl}/api/sync/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        snapshot: idemSnap,
+        expectedBaseRevision: 3,
+        stockDeltas: { 'prod-1': 1 },
+        deviceId: 'deviceA',
+        clientMutationId: mutId,
+      }),
+    });
+    assert.equal(commit4Dup.status, 200);
+    const commit4DupJson = (await commit4Dup.json()) as {
+      ok: boolean;
+      revision: number;
+      deduplicated?: boolean;
+    };
+    assert.equal(commit4DupJson.ok, true);
+    assert.equal(commit4DupJson.revision, 4);
+    assert.equal(commit4DupJson.deduplicated, true);
+
+    // Verify mutation-status endpoint reports committed=true for mutId and committed=false for unknown ID
+    const statusKnown = await fetch(
+      `${baseUrl}/api/sync/mutation-status/${encodeURIComponent(mutId)}`,
+      { headers: { Authorization: `Bearer ${devA.token}` } },
+    );
+    assert.equal(statusKnown.status, 200);
+    const statusKnownJson = (await statusKnown.json()) as {
+      committed: boolean;
+      revision?: number;
+      serverRevision: number;
+    };
+    assert.equal(statusKnownJson.committed, true);
+    assert.equal(statusKnownJson.revision, 4);
+    assert.equal(statusKnownJson.serverRevision, 4);
+
+    const statusUnknown = await fetch(
+      `${baseUrl}/api/sync/mutation-status/mut-does-not-exist`,
+      { headers: { Authorization: `Bearer ${devA.token}` } },
+    );
+    assert.equal(statusUnknown.status, 200);
+    const statusUnknownJson = (await statusUnknown.json()) as {
+      committed: boolean;
+      serverRevision: number;
+    };
+    assert.equal(statusUnknownJson.committed, false);
+    assert.equal(statusUnknownJson.serverRevision, 4);
+
+    // 11. Same clientMutationId with DIFFERENT payload is rejected with HTTP 409
+    const tamperedSnap = structuredClone(idemSnap);
+    tamperedSnap.settings = { restaurantName: 'TAMPERED', defaultDeliveryCharge: 99 };
+    const tamperedRes = await fetch(`${baseUrl}/api/sync/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        snapshot: tamperedSnap,
+        expectedBaseRevision: 3,
+        deviceId: 'deviceA',
+        clientMutationId: mutId,
+      }),
+    });
+    assert.equal(tamperedRes.status, 409);
+
+    // 11b. Same clientMutationId from a DIFFERENT deviceId is rejected with HTTP 409
+    const diffDevRes = await fetch(`${baseUrl}/api/sync/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devB.token}`,
+      },
+      body: JSON.stringify({
+        snapshot: idemSnap,
+        expectedBaseRevision: 3,
+        stockDeltas: { 'prod-1': 1 },
+        deviceId: 'deviceB',
+        clientMutationId: mutId,
+      }),
+    });
+    assert.equal(diffDevRes.status, 409);
+
+    // 11c. Same clientMutationId with changed mutationType is rejected with HTTP 409
+    const diffTypeRes = await fetch(`${baseUrl}/api/sync/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        snapshot: idemSnap,
+        expectedBaseRevision: 3,
+        stockDeltas: { 'prod-1': 1 },
+        deviceId: 'deviceA',
+        clientMutationId: mutId,
+        mutationType: 'settings',
+      }),
+    });
+    assert.equal(diffTypeRes.status, 409);
+
+    // 12. Concurrent duplicate submissions (Promise.all) deduct stock once and do not double-commit
+    const concSnap = structuredClone(snapAJson.snapshot);
+    concSnap.revision = 5;
+    concSnap.products[0].stockQuantity = 0;
+    const concMutId = 'mut-concurrent-5';
+    const [c1, c2] = await Promise.all([
+      fetch(`${baseUrl}/api/sync/commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devA.token}`,
+        },
+        body: JSON.stringify({
+          snapshot: concSnap,
+          expectedBaseRevision: 4,
+          deviceId: 'deviceA',
+          clientMutationId: concMutId,
+        }),
+      }),
+      fetch(`${baseUrl}/api/sync/commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devA.token}`,
+        },
+        body: JSON.stringify({
+          snapshot: concSnap,
+          expectedBaseRevision: 4,
+          deviceId: 'deviceA',
+          clientMutationId: concMutId,
+        }),
+      }),
+    ]);
+    assert.equal(c1.status, 200);
+    assert.equal(c2.status, 200);
+    const c1Json = (await c1.json()) as { revision: number; deduplicated?: boolean };
+    const c2Json = (await c2.json()) as { revision: number; deduplicated?: boolean };
+    assert.equal(c1Json.revision, 5);
+    assert.equal(c2Json.revision, 5);
+    assert.equal(Boolean(c1Json.deduplicated) !== Boolean(c2Json.deduplicated), true);
+
+    // 13. Cross-business isolation: another business cannot see mutId via mutation-status
+    const otherBizToken = jwt.sign(
+      { sub: 'company-2', email: 'other@biz.com', businessId: 'other_biz_2' },
+      'test-jwt-secret-key-at-least-32-chars-long',
+    );
+    const crossBizStatus = await fetch(
+      `${baseUrl}/api/sync/mutation-status/${encodeURIComponent(mutId)}`,
+      { headers: { Authorization: `Bearer ${otherBizToken}` } },
+    );
+    assert.equal(crossBizStatus.status, 200);
+    const crossBizJson = (await crossBizStatus.json()) as { committed: boolean };
+    assert.equal(crossBizJson.committed, false);
+
+    // Unauthenticated mutation-status is rejected with 401
+    const unauthMutStatus = await fetch(
+      `${baseUrl}/api/sync/mutation-status/${encodeURIComponent(mutId)}`,
+    );
+    assert.equal(unauthMutStatus.status, 401);
+
+    // 14. Transaction rollback leaves no false sync_mutations record
+    const rollbackMutId = 'mut-rollback-test';
+    const badSnap = structuredClone(concSnap);
+    badSnap.revision = 6;
+    // Null id on category violates NOT NULL constraint inside writeSnapshotInsideTx
+    badSnap.categories = [{ id: null as unknown as string, name: 'Bad', iconKey: 'x', sortOrder: 0 }];
+    const rollbackRes = await commitSnapshotTransactional(db, badSnap, 5, {}, {
+      clientMutationId: rollbackMutId,
+      deviceId: 'deviceA',
+      businessId: 'parota_co_main',
+    });
+    assert.equal(rollbackRes.ok, false);
+    const afterRollbackStatus = await fetch(
+      `${baseUrl}/api/sync/mutation-status/${encodeURIComponent(rollbackMutId)}`,
+      { headers: { Authorization: `Bearer ${devA.token}` } },
+    );
+    const afterRollbackJson = (await afterRollbackStatus.json()) as { committed: boolean };
+    assert.equal(afterRollbackJson.committed, false);
+
+    // 15. Migration tracking & repeat execution
+    await runMigrations(db); // safe repeat execution
+    const appliedMigrations = await getAppliedMigrations(db);
+    assert.deepEqual(appliedMigrations, [
+      '001_initial_schema.sql',
+      '002_idempotent_mutations.sql',
+    ]);
+
     wsA.close();
     wsBReconn.close();
-    console.log('ALL 10 TWO-DEVICE TURSO/LIBSQL BACKEND TESTS PASSED!');
+    console.log('ALL 15 TWO-DEVICE, IDEMPOTENCY & MIGRATION TURSO/LIBSQL BACKEND TESTS PASSED!');
   } finally {
     await server.close();
     db.close();

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { Client, Transaction } from '@libsql/client';
 
 export interface PosSnapshotPayload {
@@ -19,8 +20,10 @@ export interface PosSnapshotPayload {
 export interface CommitResult {
   ok: boolean;
   conflict?: boolean;
+  deduplicated?: boolean;
   error?: string;
   revision: number;
+  clientMutationId?: string;
   latestSnapshot?: PosSnapshotPayload;
 }
 
@@ -456,14 +459,178 @@ export async function migrateOnceIfEmpty(
   }
 }
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(obj).sort()) {
+      const v = obj[key];
+      if (v !== undefined) {
+        sorted[key] = canonicalizeValue(v);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function computeMutationPayloadHash(
+  snapshot: PosSnapshotPayload,
+  stockDeltas: Record<string, number> = {},
+  context?: { businessId?: string; deviceId?: string; mutationType?: string },
+): string {
+  const canonical = canonicalizeValue({
+    businessId: context?.businessId ?? 'parota_co_main',
+    deviceId: context?.deviceId ?? 'unknown',
+    mutationType: context?.mutationType ?? 'general',
+    schemaVersion: snapshot.schemaVersion,
+    nextBillSequence: snapshot.nextBillSequence,
+    settings: snapshot.settings,
+    categories: snapshot.categories,
+    products: snapshot.products,
+    tables: snapshot.tables,
+    customers: snapshot.customers,
+    activeOrders: snapshot.activeOrders,
+    deliveryOrders: snapshot.deliveryOrders,
+    cancelledOrders: snapshot.cancelledOrders,
+    bills: snapshot.bills,
+    auditLogs: snapshot.auditLogs,
+    stockDeltas,
+  });
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(canonical))
+    .digest('hex');
+}
+
+function isMissingSyncMutationsTableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no such table:\s*sync_mutations/i.test(msg);
+}
+
+export async function getMutationStatus(
+  db: Client,
+  clientMutationId: string,
+  businessId = 'parota_co_main',
+): Promise<{ committed: boolean; revision?: number; serverRevision: number }> {
+  const metaRes = await db.execute(
+    'SELECT revision FROM business_settings WHERE id = 1',
+  );
+  const serverRevision =
+    metaRes.rows.length > 0 ? Number(metaRes.rows[0].revision ?? 0) : 0;
+
+  try {
+    const mutRes = await db.execute({
+      sql: 'SELECT committed_revision FROM sync_mutations WHERE business_id = ? AND client_mutation_id = ?',
+      args: [businessId, clientMutationId],
+    });
+    if (mutRes.rows.length > 0) {
+      return {
+        committed: true,
+        revision: Number(mutRes.rows[0].committed_revision ?? serverRevision),
+        serverRevision,
+      };
+    }
+  } catch (err) {
+    if (!isMissingSyncMutationsTableError(err)) {
+      throw err;
+    }
+  }
+
+  return { committed: false, serverRevision };
+}
+
 export async function commitSnapshotTransactional(
   db: Client,
   nextSnapshot: PosSnapshotPayload,
   expectedBaseRevision: number,
   stockDeltas: Record<string, number> = {},
+  options?: {
+    clientMutationId?: string;
+    deviceId?: string;
+    businessId?: string;
+    mutationType?: string;
+  },
 ): Promise<CommitResult> {
+  const clientMutationId = options?.clientMutationId?.trim() || undefined;
+  const deviceId = options?.deviceId?.trim() || 'unknown';
+  const businessId = options?.businessId?.trim() || 'parota_co_main';
+  const mutationType = options?.mutationType?.trim() || 'general';
+  const payloadHash = clientMutationId
+    ? computeMutationPayloadHash(nextSnapshot, stockDeltas, {
+        businessId,
+        deviceId,
+        mutationType,
+      })
+    : '';
   const tx = await db.transaction('write');
   try {
+    if (clientMutationId) {
+      try {
+        const existingMut = await tx.execute({
+          sql: 'SELECT committed_revision, payload_hash, device_id FROM sync_mutations WHERE business_id = ? AND client_mutation_id = ?',
+          args: [businessId, clientMutationId],
+        });
+        if (existingMut.rows.length > 0) {
+          const committedRev = Number(
+            existingMut.rows[0].committed_revision ?? 0,
+          );
+          const storedHash = String(existingMut.rows[0].payload_hash ?? '');
+          const storedDeviceId = String(existingMut.rows[0].device_id ?? '');
+          if (storedDeviceId && storedDeviceId !== deviceId) {
+            const metaForConflict = await tx.execute(
+              'SELECT revision FROM business_settings WHERE id = 1',
+            );
+            const currentServerRev =
+              metaForConflict.rows.length > 0
+                ? Number(metaForConflict.rows[0].revision ?? committedRev)
+                : committedRev;
+            await tx.rollback();
+            return {
+              ok: false,
+              conflict: true,
+              revision: currentServerRev,
+              clientMutationId,
+              error:
+                'Idempotency conflict: clientMutationId belongs to a different device.',
+            };
+          }
+          if (storedHash && storedHash !== payloadHash) {
+            const metaForConflict = await tx.execute(
+              'SELECT revision FROM business_settings WHERE id = 1',
+            );
+            const currentServerRev =
+              metaForConflict.rows.length > 0
+                ? Number(metaForConflict.rows[0].revision ?? committedRev)
+                : committedRev;
+            await tx.rollback();
+            return {
+              ok: false,
+              conflict: true,
+              revision: currentServerRev,
+              clientMutationId,
+              error:
+                'Idempotency conflict: clientMutationId was already committed with a different payload.',
+            };
+          }
+          await tx.rollback();
+          return {
+            ok: true,
+            deduplicated: true,
+            revision: committedRev,
+            clientMutationId,
+          };
+        }
+      } catch (err) {
+        if (!isMissingSyncMutationsTableError(err)) {
+          throw err;
+        }
+      }
+    }
+
     const metaRes = await tx.execute(
       'SELECT revision FROM business_settings WHERE id = 1',
     );
@@ -510,8 +677,29 @@ export async function commitSnapshotTransactional(
 
     const nowIso = new Date().toISOString();
     await writeSnapshotInsideTx(tx, nextSnapshot, nowIso, false);
+    if (clientMutationId) {
+      try {
+        await tx.execute({
+          sql: `INSERT INTO sync_mutations (business_id, client_mutation_id, device_id, payload_hash, expected_base_revision, committed_revision, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'committed', ?)`,
+          args: [
+            businessId,
+            clientMutationId,
+            deviceId,
+            payloadHash,
+            expectedBaseRevision,
+            nextSnapshot.revision,
+            nowIso,
+          ],
+        });
+      } catch (err) {
+        if (!isMissingSyncMutationsTableError(err)) {
+          throw err;
+        }
+      }
+    }
     await tx.commit();
-    return { ok: true, revision: nextSnapshot.revision };
+    return { ok: true, revision: nextSnapshot.revision, clientMutationId };
   } catch (err) {
     try {
       await tx.rollback();

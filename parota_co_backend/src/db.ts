@@ -25,19 +25,103 @@ export function createTursoClient(options?: {
   });
 }
 
-export async function runMigrations(db: Client): Promise<void> {
-  const migrationPath = path.resolve(
-    __dirname,
-    '../migrations/001_initial_schema.sql',
-  );
-  const sql = fs.readFileSync(migrationPath, 'utf-8');
-  const withoutComments = sql.replace(/--.*$/gm, '');
-  const statements = withoutComments
-    .split(';')
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+export async function getAppliedMigrations(db: Client): Promise<string[]> {
+  try {
+    const res = await db.execute(
+      'SELECT id FROM schema_migrations ORDER BY id ASC',
+    );
+    return res.rows.map((r) => String(r.id));
+  } catch {
+    return [];
+  }
+}
 
-  for (const stmt of statements) {
-    await db.execute(stmt);
+const EXPECTED_001_TABLES = [
+  'business_settings',
+  'company_account',
+  'categories',
+  'products',
+  'restaurant_tables',
+  'customers',
+  'orders',
+  'bills',
+  'payments',
+  'refunds',
+  'audit_logs',
+];
+
+export async function runMigrations(db: Client): Promise<void> {
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS schema_migrations (
+       id TEXT PRIMARY KEY,
+       applied_at TEXT NOT NULL
+     )`,
+  );
+
+  const migrationsDir = path.resolve(__dirname, '../migrations');
+  const files = fs
+    .readdirSync(migrationsDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+
+  const existingTablesRes = await db.execute(
+    "SELECT name FROM sqlite_master WHERE type = 'table'",
+  );
+  const existingTables = new Set(
+    existingTablesRes.rows.map((r) => String(r.name)),
+  );
+
+  for (const file of files) {
+    const applied = await db.execute({
+      sql: 'SELECT 1 FROM schema_migrations WHERE id = ?',
+      args: [file],
+    });
+    if (applied.rows.length > 0) continue;
+
+    // Safe adoption check for pre-tracker 001_initial_schema.sql
+    if (file === '001_initial_schema.sql') {
+      const present = EXPECTED_001_TABLES.filter((t) => existingTables.has(t));
+      if (present.length === EXPECTED_001_TABLES.length) {
+        await db.execute({
+          sql: 'INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)',
+          args: [file, new Date().toISOString()],
+        });
+        continue;
+      }
+      if (present.length > 0) {
+        const missing = EXPECTED_001_TABLES.filter(
+          (t) => !existingTables.has(t),
+        );
+        throw new Error(
+          `Ambiguous migration state for 001_initial_schema.sql: found [${present.join(', ')}] but missing [${missing.join(', ')}].`,
+        );
+      }
+    }
+
+    const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf-8');
+    const withoutComments = sql.replace(/--.*$/gm, '');
+    const statements = withoutComments
+      .split(';')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const tx = await db.transaction('write');
+    try {
+      for (const stmt of statements) {
+        await tx.execute(stmt);
+      }
+      await tx.execute({
+        sql: 'INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)',
+        args: [file, new Date().toISOString()],
+      });
+      await tx.commit();
+    } catch (err) {
+      try {
+        await tx.rollback();
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
   }
 }
