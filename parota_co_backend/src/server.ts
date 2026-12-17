@@ -7,11 +7,17 @@ import jwt from 'jsonwebtoken';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Client } from '@libsql/client';
 
+import { ServerMetrics } from './metrics.js';
+import { SlidingRateLimiter } from './rate-limit.js';
 import {
+  commitEntityBillingTransactional,
   commitSnapshotTransactional,
   getMutationStatus,
+  getTenantRevision,
   migrateOnceIfEmpty,
-  readFullSnapshot,
+  readBillsPaginated,
+  readFullSnapshotAndCache,
+  type EntityCommitPayload,
   type PosSnapshotPayload,
 } from './sync-store.js';
 
@@ -25,7 +31,12 @@ export interface PosBackendServer {
   app: express.Express;
   httpServer: http.Server;
   wss: WebSocketServer;
-  broadcastRevision: (revision: number, actorDeviceId?: string) => void;
+  metrics: ServerMetrics;
+  broadcastRevision: (
+    revision: number,
+    actorDeviceId?: string,
+    businessId?: string,
+  ) => void;
   close: () => Promise<void>;
 }
 
@@ -34,18 +45,54 @@ export function createPosServer(options: {
   jwtSecret: string;
   jwtExpiresIn?: string;
   corsOrigin?: string;
+  rateLimitPerDevicePerMin?: number;
 }): PosBackendServer {
-  const { db, jwtSecret, jwtExpiresIn = '30d', corsOrigin = '*' } = options;
+  const {
+    db,
+    jwtSecret,
+    jwtExpiresIn = '30d',
+    corsOrigin = '*',
+    rateLimitPerDevicePerMin = 600,
+  } = options;
   const app = express();
+  const metrics = new ServerMetrics();
 
   app.use(helmet());
   app.use(cors({ origin: corsOrigin }));
   app.use(express.json({ limit: '5mb' }));
 
+  app.use((req, res, next) => {
+    const start = process.hrtime.bigint();
+    res.on('finish', () => {
+      const elapsedMs = Number(process.hrtime.bigint() - start) / 1_000_000;
+      metrics.recordRequest(elapsedMs, res.statusCode);
+    });
+    next();
+  });
+
+  const loginLimiter = new SlidingRateLimiter(60_000, 60);
+  const apiLimiter = new SlidingRateLimiter(60_000, rateLimitPerDevicePerMin);
+
   const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+  httpServer.requestTimeout = 30_000;
+
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
 
-  const clients = new Map<WebSocket, { deviceId: string; email: string }>();
+  const clients = new Map<
+    WebSocket,
+    { deviceId: string; email: string; businessId: string }
+  >();
+  const businessRooms = new Map<string, Set<WebSocket>>();
+  const pendingBroadcasts = new Map<
+    string,
+    {
+      revision: number;
+      actorDeviceId?: string;
+      timer: NodeJS.Timeout;
+    }
+  >();
 
   function verifyJwt(token: string): AuthTokenPayload | null {
     try {
@@ -70,18 +117,49 @@ export function createPosServer(options: {
     next();
   }
 
-  function broadcastRevision(revision: number, actorDeviceId?: string): void {
+  const deviceRateLimit = apiLimiter.middleware((req) => {
+    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+    const deviceId =
+      String(req.headers['x-device-id'] ?? req.body?.deviceId ?? req.ip ?? 'anon');
+    return `${authUser?.businessId ?? 'anon'}:${deviceId}`;
+  });
+
+  function flushBroadcast(businessId: string): void {
+    const pending = pendingBroadcasts.get(businessId);
+    if (!pending) return;
+    pendingBroadcasts.delete(businessId);
+    const room = businessRooms.get(businessId);
+    if (!room || room.size === 0) return;
+
     const msg = JSON.stringify({
       type: 'SNAPSHOT_UPDATED',
-      revision,
-      actorDeviceId: actorDeviceId ?? null,
+      revision: pending.revision,
+      businessId,
+      actorDeviceId: pending.actorDeviceId ?? null,
       timestamp: new Date().toISOString(),
     });
-    for (const [ws] of clients.entries()) {
+    for (const ws of room) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(msg);
       }
     }
+  }
+
+  function broadcastRevision(
+    revision: number,
+    actorDeviceId?: string,
+    businessId = 'parota_co_main',
+  ): void {
+    const existing = pendingBroadcasts.get(businessId);
+    if (existing) {
+      if (revision >= existing.revision) {
+        existing.revision = revision;
+        existing.actorDeviceId = actorDeviceId;
+      }
+      return;
+    }
+    const timer = setTimeout(() => flushBroadcast(businessId), 15);
+    pendingBroadcasts.set(businessId, { revision, actorDeviceId, timer });
   }
 
   wss.on('connection', async (ws, req) => {
@@ -96,29 +174,35 @@ export function createPosServer(options: {
       return;
     }
 
-    clients.set(ws, { deviceId, email: payload.email });
+    const businessId = payload.businessId || 'parota_co_main';
+    clients.set(ws, { deviceId, email: payload.email, businessId });
+    let room = businessRooms.get(businessId);
+    if (!room) {
+      room = new Set<WebSocket>();
+      businessRooms.set(businessId, room);
+    }
+    room.add(ws);
+
     ws.send(
       JSON.stringify({
         type: 'CONNECTED',
         email: payload.email,
+        businessId,
         deviceId,
         timestamp: new Date().toISOString(),
       }),
     );
 
-    // Missed-event recovery on reconnect
+    // Missed-event recovery on reconnect scoped to businessId
     if (lastRevision >= 0) {
       try {
-        const meta = await db.execute(
-          'SELECT revision FROM business_settings WHERE id = 1',
-        );
-        const serverRev =
-          meta.rows.length > 0 ? Number(meta.rows[0].revision ?? 0) : 0;
+        const serverRev = await getTenantRevision(db, businessId);
         if (serverRev > lastRevision && ws.readyState === WebSocket.OPEN) {
           ws.send(
             JSON.stringify({
               type: 'SYNC_REQUIRED',
               revision: serverRev,
+              businessId,
               timestamp: new Date().toISOString(),
             }),
           );
@@ -130,78 +214,155 @@ export function createPosServer(options: {
 
     ws.on('close', () => {
       clients.delete(ws);
+      const r = businessRooms.get(businessId);
+      if (r) {
+        r.delete(ws);
+        if (r.size === 0) {
+          businessRooms.delete(businessId);
+        }
+      }
     });
   });
 
-  // Health check
+  // Health & diagnostics endpoints
   app.get('/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'parota-co-pos-backend' });
+    res.json({
+      status: 'ok',
+      service: 'parota-co-pos-backend',
+      activeWebSockets: clients.size,
+      businessesConnected: businessRooms.size,
+    });
   });
 
-  // Single authorized company login (NO registration / signup endpoint)
-  app.post('/api/auth/login', async (req, res) => {
-    const email = String(req.body?.email ?? '').trim().toLowerCase();
-    const password = String(req.body?.password ?? '');
-    if (!email || !password) {
-      res.status(400).json({ error: 'Company email and password are required.' });
-      return;
-    }
+  app.get('/api/health/metrics', requireAuth, (_req, res) => {
+    res.json({
+      status: 'ok',
+      metrics: metrics.snapshot(clients.size, businessRooms.size),
+    });
+  });
 
-    try {
-      const accRes = await db.execute({
-        sql: 'SELECT id, email, password_hash, display_name FROM company_account WHERE id = 1',
-        args: [],
-      });
-      if (accRes.rows.length === 0) {
-        res.status(503).json({
-          error:
-            'Company account has not been initialized. Run `npm run init-account` on the server.',
-        });
-        return;
-      }
-      const row = accRes.rows[0];
-      const storedEmail = String(row.email).trim().toLowerCase();
-      const storedHash = String(row.password_hash);
-      const ok = email === storedEmail && (await bcrypt.compare(password, storedHash));
-      if (!ok) {
-        res.status(401).json({ error: 'Invalid company email or password.' });
-        return;
-      }
-
-      const token = jwt.sign(
-        {
-          sub: 'company-1',
-          email: storedEmail,
-          businessId: 'parota_co_main',
-        } satisfies AuthTokenPayload,
-        jwtSecret,
-        { expiresIn: jwtExpiresIn as jwt.SignOptions['expiresIn'] },
+  // Company / business login (supports multi-business accounts + legacy company_account fallback)
+  app.post(
+    '/api/auth/login',
+    loginLimiter.middleware((req) => {
+      const dev = String(
+        req.headers['x-device-id'] ?? req.body?.deviceId ?? 'shared',
       );
+      return `${req.ip || 'unknown'}:${dev}`;
+    }),
+    async (req, res) => {
+      const email = String(req.body?.email ?? '').trim().toLowerCase();
+      const password = String(req.body?.password ?? '');
+      if (!email || !password) {
+        res
+          .status(400)
+          .json({ error: 'Company email and password are required.' });
+        return;
+      }
 
-      res.json({
-        token,
-        user: {
-          uid: 'company-1',
-          email: storedEmail,
-          displayName: String(row.display_name ?? 'PAROTA & CO.'),
-        },
-      });
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Login failed.',
-      });
-    }
-  });
+      try {
+        let accountId = 'company-1';
+        let businessId = 'parota_co_main';
+        let storedEmail = '';
+        let storedHash = '';
+        let displayName = 'PAROTA & CO.';
+        let found = false;
+
+        try {
+          const multiRes = await db.execute({
+            sql: 'SELECT id, business_id, email, password_hash, display_name FROM business_accounts WHERE LOWER(email) = ? LIMIT 1',
+            args: [email],
+          });
+          if (multiRes.rows.length > 0) {
+            const row = multiRes.rows[0];
+            accountId = String(row.id);
+            businessId = String(row.business_id || 'parota_co_main');
+            storedEmail = String(row.email).trim().toLowerCase();
+            storedHash = String(row.password_hash);
+            displayName = String(row.display_name ?? 'PAROTA & CO.');
+            found = true;
+          }
+        } catch {
+          // business_accounts may not exist prior to migration 003
+        }
+
+        if (!found) {
+          const accRes = await db.execute({
+            sql: 'SELECT id, email, password_hash, display_name FROM company_account WHERE id = 1',
+            args: [],
+          });
+          if (accRes.rows.length === 0) {
+            res.status(503).json({
+              error:
+                'Company account has not been initialized. Run `npm run init-account` on the server.',
+            });
+            return;
+          }
+          const row = accRes.rows[0];
+          storedEmail = String(row.email).trim().toLowerCase();
+          storedHash = String(row.password_hash);
+          displayName = String(row.display_name ?? 'PAROTA & CO.');
+          found = email === storedEmail;
+        }
+
+        const ok = found && (await bcrypt.compare(password, storedHash));
+        if (!ok) {
+          res.status(401).json({ error: 'Invalid company email or password.' });
+          return;
+        }
+
+        const token = jwt.sign(
+          {
+            sub: accountId,
+            email: storedEmail,
+            businessId,
+          } satisfies AuthTokenPayload,
+          jwtSecret,
+          { expiresIn: jwtExpiresIn as jwt.SignOptions['expiresIn'] },
+        );
+
+        res.json({
+          token,
+          user: {
+            uid: accountId,
+            email: storedEmail,
+            businessId,
+            displayName,
+          },
+        });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Login failed.',
+        });
+      }
+    },
+  );
 
   app.get('/api/auth/me', requireAuth, (req, res) => {
     const user = (req as Request & { authUser?: AuthTokenPayload }).authUser;
     res.json({ user });
   });
 
-  // Fetch full shared cloud snapshot
-  app.get('/api/sync/snapshot', requireAuth, async (_req, res) => {
+  // Fetch full shared cloud snapshot (supports ?sinceRevision=N for 304 Not Modified)
+  app.get('/api/sync/snapshot', requireAuth, deviceRateLimit, async (req, res) => {
+    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+    const businessId = authUser?.businessId ?? 'parota_co_main';
+    const sinceRevRaw = req.query.sinceRevision;
     try {
-      const snapshot = await readFullSnapshot(db);
+      if (sinceRevRaw !== undefined) {
+        const sinceRev = Number(sinceRevRaw);
+        if (Number.isFinite(sinceRev) && sinceRev >= 0) {
+          const currentRev = await getTenantRevision(db, businessId);
+          if (currentRev > 0 && currentRev <= sinceRev) {
+            res.status(304).end();
+            return;
+          }
+        }
+      }
+      const snapshot = await readFullSnapshotAndCache(db, businessId, {
+        useCache: true,
+        metrics,
+      });
       res.json({ snapshot });
     } catch (err) {
       res.status(500).json({
@@ -210,17 +371,39 @@ export function createPosServer(options: {
     }
   });
 
+  // Server-side paginated bills endpoint
+  app.get('/api/sync/bills', requireAuth, deviceRateLimit, async (req, res) => {
+    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+    const businessId = authUser?.businessId ?? 'parota_co_main';
+    const page = Number(req.query.page ?? 1);
+    const limit = Number(req.query.limit ?? 50);
+    try {
+      const result = await readBillsPaginated(db, businessId, page, limit);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load bills.',
+      });
+    }
+  });
+
   // Controlled one-time migration from SharedPreferences JSON
-  app.post('/api/sync/migrate', requireAuth, async (req, res) => {
+  app.post('/api/sync/migrate', requireAuth, deviceRateLimit, async (req, res) => {
     const localSnapshot = req.body?.snapshot as PosSnapshotPayload | undefined;
+    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+    const businessId = authUser?.businessId ?? 'parota_co_main';
     if (!localSnapshot) {
       res.status(400).json({ error: 'Missing snapshot payload.' });
       return;
     }
     try {
-      const result = await migrateOnceIfEmpty(db, localSnapshot);
+      const result = await migrateOnceIfEmpty(db, localSnapshot, businessId);
       if (result.migrated) {
-        broadcastRevision(result.snapshot.revision, req.body?.deviceId);
+        broadcastRevision(
+          result.snapshot.revision,
+          req.body?.deviceId,
+          businessId,
+        );
       }
       res.json(result);
     } catch (err) {
@@ -231,26 +414,34 @@ export function createPosServer(options: {
   });
 
   // Check whether a clientMutationId was already committed (used for timeout recovery)
-  app.get('/api/sync/mutation-status/:clientMutationId', requireAuth, async (req, res) => {
-    const clientMutationId = String(req.params.clientMutationId ?? '').trim();
-    if (!clientMutationId) {
-      res.status(400).json({ error: 'Missing clientMutationId.' });
-      return;
-    }
-    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
-    const businessId = authUser?.businessId ?? 'parota_co_main';
-    try {
-      const status = await getMutationStatus(db, clientMutationId, businessId);
-      res.json(status);
-    } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to check mutation status.',
-      });
-    }
-  });
+  app.get(
+    '/api/sync/mutation-status/:clientMutationId',
+    requireAuth,
+    deviceRateLimit,
+    async (req, res) => {
+      const clientMutationId = String(req.params.clientMutationId ?? '').trim();
+      if (!clientMutationId) {
+        res.status(400).json({ error: 'Missing clientMutationId.' });
+        return;
+      }
+      const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+      const businessId = authUser?.businessId ?? 'parota_co_main';
+      try {
+        const status = await getMutationStatus(db, clientMutationId, businessId);
+        res.json(status);
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to check mutation status.',
+        });
+      }
+    },
+  );
 
   // Transactional commit with optimistic revision & stock conflict validation
-  app.post('/api/sync/commit', requireAuth, async (req, res) => {
+  app.post('/api/sync/commit', requireAuth, deviceRateLimit, async (req, res) => {
     const nextSnapshot = req.body?.snapshot as PosSnapshotPayload | undefined;
     const expectedBaseRevision = Number(req.body?.expectedBaseRevision ?? 0);
     const stockDeltas = (req.body?.stockDeltas ?? {}) as Record<string, number>;
@@ -274,17 +465,58 @@ export function createPosServer(options: {
       nextSnapshot,
       expectedBaseRevision,
       stockDeltas,
-      { clientMutationId, deviceId, businessId, mutationType },
+      { clientMutationId, deviceId, businessId, mutationType, metrics },
     );
 
     if (!result.ok) {
+      if (result.conflict) metrics.recordConflict();
+      else metrics.recordSyncFailure();
       res.status(result.conflict ? 409 : 500).json(result);
       return;
     }
 
     // Broadcast ONLY after a fresh Turso/SQLite transaction commits (skip duplicate acks)
     if (!result.deduplicated) {
-      broadcastRevision(result.revision, deviceId);
+      broadcastRevision(result.revision, deviceId, businessId);
+    }
+    res.json(result);
+  });
+
+  // Entity-level billing/order/inventory commit (eliminates global revision 409 conflicts)
+  app.post('/api/sync/entity-commit', requireAuth, deviceRateLimit, async (req, res) => {
+    const payload = req.body?.payload as EntityCommitPayload | undefined;
+    const deviceId = req.body?.deviceId ? String(req.body.deviceId) : undefined;
+    const clientMutationId = req.body?.clientMutationId
+      ? String(req.body.clientMutationId).trim()
+      : undefined;
+    const mutationType = req.body?.mutationType
+      ? String(req.body.mutationType).trim()
+      : undefined;
+    const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
+    const businessId = authUser?.businessId ?? 'parota_co_main';
+
+    if (!payload || (!payload.bill && !payload.order && !payload.tableUpdate && !payload.customer)) {
+      res.status(400).json({ error: 'Missing entity commit payload.' });
+      return;
+    }
+
+    const result = await commitEntityBillingTransactional(db, payload, {
+      clientMutationId,
+      deviceId,
+      businessId,
+      mutationType,
+      metrics,
+    });
+
+    if (!result.ok) {
+      if (result.conflict) metrics.recordConflict();
+      else metrics.recordSyncFailure();
+      res.status(result.conflict ? 409 : 500).json(result);
+      return;
+    }
+
+    if (!result.deduplicated) {
+      broadcastRevision(result.revision, deviceId, businessId);
     }
     res.json(result);
   });
@@ -293,9 +525,14 @@ export function createPosServer(options: {
     app,
     httpServer,
     wss,
+    metrics,
     broadcastRevision,
     close: () =>
       new Promise<void>((resolve) => {
+        for (const [bId, pending] of pendingBroadcasts.entries()) {
+          clearTimeout(pending.timer);
+          flushBroadcast(bId);
+        }
         for (const ws of clients.keys()) {
           ws.close();
         }

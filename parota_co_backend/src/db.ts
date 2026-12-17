@@ -25,6 +25,16 @@ export function createTursoClient(options?: {
   });
 }
 
+export async function configureDbPragmas(db: Client): Promise<void> {
+  try {
+    await db.execute('PRAGMA journal_mode = WAL');
+    await db.execute('PRAGMA synchronous = NORMAL');
+    await db.execute('PRAGMA busy_timeout = 5000');
+  } catch {
+    // Remote Turso HTTP connections manage WAL/concurrency server-side.
+  }
+}
+
 export async function getAppliedMigrations(db: Client): Promise<string[]> {
   try {
     const res = await db.execute(
@@ -51,6 +61,7 @@ const EXPECTED_001_TABLES = [
 ];
 
 export async function runMigrations(db: Client): Promise<void> {
+  await configureDbPragmas(db);
   await db.execute(
     `CREATE TABLE IF NOT EXISTS schema_migrations (
        id TEXT PRIMARY KEY,

@@ -1,6 +1,6 @@
 import 'dotenv/config';
 
-import { createTursoClient } from './db.js';
+import { createTursoClient, runMigrations } from './db.js';
 import { createPosServer } from './server.js';
 
 async function main() {
@@ -10,6 +10,7 @@ async function main() {
   }
   const port = Number(process.env.PORT ?? 4000);
   const db = createTursoClient();
+  await runMigrations(db);
 
   const server = createPosServer({
     db,

@@ -477,6 +477,7 @@ async function run() {
     assert.deepEqual(appliedMigrations, [
       '001_initial_schema.sql',
       '002_idempotent_mutations.sql',
+      '003_scalability_multitenant.sql',
     ]);
 
     wsA.close();
