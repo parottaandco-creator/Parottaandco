@@ -495,7 +495,17 @@ export function createPosServer(options: {
     const authUser = (req as Request & { authUser?: AuthTokenPayload }).authUser;
     const businessId = authUser?.businessId ?? 'parota_co_main';
 
-    if (!payload || (!payload.bill && !payload.order && !payload.tableUpdate && !payload.customer)) {
+    if (
+      !payload ||
+      (!payload.bill &&
+        !payload.order &&
+        !payload.tableUpdate &&
+        !payload.customer &&
+        !payload.category &&
+        !payload.removeCategoryId &&
+        !payload.product &&
+        !payload.removeProductId)
+    ) {
       res.status(400).json({ error: 'Missing entity commit payload.' });
       return;
     }

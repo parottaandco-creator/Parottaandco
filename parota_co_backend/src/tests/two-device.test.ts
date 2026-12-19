@@ -478,11 +478,116 @@ async function run() {
       '001_initial_schema.sql',
       '002_idempotent_mutations.sql',
       '003_scalability_multitenant.sql',
+      '004_bill_number_allocation.sql',
     ]);
+
+    // 16. Simultaneous Category + Product + Billing entity commits
+    const simCatMut = 'mut-sim-cat-1';
+    const simProdMut = 'mut-sim-prod-1';
+    const simBillMut = 'mut-sim-bill-1';
+    const [catResp, prodResp, billResp] = await Promise.all([
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devA.token}`,
+        },
+        body: JSON.stringify({
+          deviceId: 'deviceA',
+          clientMutationId: simCatMut,
+          mutationType: 'category_add',
+          payload: {
+            category: {
+              id: 'cat-2',
+              name: 'Beverages',
+              iconKey: 'local_cafe',
+              sortOrder: 2,
+            },
+          },
+        }),
+      }),
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devB.token}`,
+        },
+        body: JSON.stringify({
+          deviceId: 'deviceB',
+          clientMutationId: simProdMut,
+          mutationType: 'product_add',
+          payload: {
+            product: {
+              id: 'prod-2',
+              name: 'Masala Chai',
+              categoryId: 'cat-2',
+              price: 25,
+              isAvailable: true,
+              isVeg: true,
+              iconKey: 'local_cafe',
+              gstRate: 0,
+              trackInventory: true,
+              stockQuantity: 20,
+              lowStockThreshold: 5,
+            },
+          },
+        }),
+      }),
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devA.token}`,
+        },
+        body: JSON.stringify({
+          deviceId: 'deviceA',
+          clientMutationId: simBillMut,
+          mutationType: 'bill_paid',
+          payload: {
+            bill: {
+              id: 'bill-sim-1',
+              billNumber: 'PC-SIM-1',
+              orderId: 'ord-sim-1',
+              orderNumber: 'ORD-SIM-1',
+              orderType: 'takeaway',
+              customer: { name: 'Walk-in', phone: '' },
+              items: [{ productId: 'prod-1', productName: 'Plain Parotta', unitPrice: 40, quantity: 0, gstRate: 0 }],
+              subtotal: 0,
+              discount: 0,
+              total: 0,
+              payment: { id: 'pay-sim-1', method: 'cash', amount: 0, status: 'completed', paidAt: new Date().toISOString() },
+              payments: [{ id: 'pay-sim-1', method: 'cash', amount: 0, status: 'completed', paidAt: new Date().toISOString() }],
+              createdAt: new Date().toISOString(),
+              status: 'paid',
+              closureStatus: 'closed',
+            },
+          },
+        }),
+      }),
+    ]);
+
+    assert.equal(catResp.status, 200);
+    assert.equal(prodResp.status, 200);
+    assert.equal(billResp.status, 200);
+
+    const latestAfterSim = await fetch(`${baseUrl}/api/sync/snapshot`, {
+      headers: { Authorization: `Bearer ${devB.token}` },
+    });
+    assert.equal(latestAfterSim.status, 200);
+    const latestSimJson = (await latestAfterSim.json()) as {
+      snapshot: {
+        categories: Array<{ id: string }>;
+        products: Array<{ id: string }>;
+        bills: Array<{ id: string }>;
+      };
+    };
+    assert.ok(latestSimJson.snapshot.categories.some((c) => c.id === 'cat-2'));
+    assert.ok(latestAfterSim.ok && latestSimJson.snapshot.products.some((p) => p.id === 'prod-2'));
+    assert.ok(latestSimJson.snapshot.bills.some((b) => b.id === 'bill-sim-1'));
 
     wsA.close();
     wsBReconn.close();
-    console.log('ALL 15 TWO-DEVICE, IDEMPOTENCY & MIGRATION TURSO/LIBSQL BACKEND TESTS PASSED!');
+    console.log('ALL 16 TWO-DEVICE, ENTITY-COMMIT, IDEMPOTENCY & MIGRATION TURSO/LIBSQL BACKEND TESTS PASSED!');
   } finally {
     await server.close();
     db.close();
