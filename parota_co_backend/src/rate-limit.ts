@@ -13,8 +13,18 @@ export class SlidingRateLimiter {
     private readonly maxRequests: number,
   ) {}
 
+  private pruneExpired(now: number): void {
+    if (this.buckets.size < 2000) return;
+    for (const [k, v] of this.buckets.entries()) {
+      if (v.resetAt <= now) {
+        this.buckets.delete(k);
+      }
+    }
+  }
+
   allow(key: string): { allowed: boolean; retryAfterSec: number } {
     const now = Date.now();
+    this.pruneExpired(now);
     const cur = this.buckets.get(key);
     if (!cur || cur.resetAt <= now) {
       this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });

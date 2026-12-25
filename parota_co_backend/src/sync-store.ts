@@ -39,6 +39,7 @@ type SqlExecutor = Client | Transaction;
 
 export interface SyncMetricsHook {
   recordDbQuery: (durationMs: number) => void;
+  recordDbError?: () => void;
   recordCacheHit: () => void;
   recordCacheMiss: () => void;
 }
@@ -1112,6 +1113,7 @@ export async function commitSnapshotTransactional(
       });
       return { ok: true, revision: nextSnapshot.revision, clientMutationId };
     } catch (err) {
+      options?.metrics?.recordDbError?.();
       try {
         await tx.rollback();
       } catch {
@@ -1245,6 +1247,17 @@ export async function commitEntityBillingTransactional(
                   : undefined;
               }
             }
+            let dedupOrderNumber: string | undefined;
+            const dedupOrderId = payload.order ? String(payload.order.id) : undefined;
+            if (dedupOrderId) {
+              const oRes = await tx.execute({
+                sql: 'SELECT order_number FROM orders WHERE business_id = ? AND id = ? LIMIT 1',
+                args: [businessId, dedupOrderId],
+              });
+              if (oRes.rows.length > 0) {
+                dedupOrderNumber = String(oRes.rows[0].order_number);
+              }
+            }
             await tx.rollback();
             return {
               ok: true,
@@ -1254,6 +1267,8 @@ export async function commitEntityBillingTransactional(
               billId: dedupBillId,
               billNumber: dedupBillNumber,
               provisionalBillNumber: dedupProvisional,
+              orderId: dedupOrderId,
+              orderNumber: dedupOrderNumber,
             };
           }
         } catch (err) {
@@ -1938,9 +1953,11 @@ export async function commitEntityBillingTransactional(
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      options?.metrics?.recordDbError?.();
       console.error(
         `[SYNC_ERR] op=entity_commit businessId=${businessId} mutId=${clientMutationId ?? 'none'} err=${msg}`,
       );
+      options?.metrics?.recordDbError?.();
       try {
         await tx.rollback();
       } catch {

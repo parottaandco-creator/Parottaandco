@@ -7,7 +7,10 @@ export class ServerMetrics {
   private cacheHits = 0;
   private cacheMisses = 0;
   private dbQueries = 0;
+  private dbErrors = 0;
   private dbTotalMs = 0;
+  private snapshotRequests = 0;
+  private snapshot304Count = 0;
   private readonly recentLatenciesMs: number[] = [];
   private readonly recentRequestTimestamps: number[] = [];
   private prevCpu = process.cpuUsage();
@@ -38,6 +41,15 @@ export class ServerMetrics {
     this.dbTotalMs += durationMs;
   }
 
+  recordDbError(): void {
+    this.dbErrors += 1;
+  }
+
+  recordSnapshotRequest(is304 = false): void {
+    this.snapshotRequests += 1;
+    if (is304) this.snapshot304Count += 1;
+  }
+
   recordCacheHit(): void {
     this.cacheHits += 1;
   }
@@ -54,7 +66,11 @@ export class ServerMetrics {
     this.conflictCount += 1;
   }
 
-  snapshot(activeWebSockets: number, businessesConnected: number) {
+  snapshot(
+    activeWebSockets: number,
+    businessesConnected: number,
+    connectedDevices = activeWebSockets,
+  ) {
     const sorted = [...this.recentLatenciesMs].sort((a, b) => a - b);
     const pct = (p: number) => {
       if (sorted.length === 0) return 0;
@@ -91,6 +107,7 @@ export class ServerMetrics {
     return {
       uptimeSeconds: Math.floor((now - this.startTimeMs) / 1000),
       activeWebSockets,
+      connectedDevices,
       businessesConnected,
       totalRequests: this.totalRequests,
       requestsPerSecond: rps,
@@ -102,6 +119,7 @@ export class ServerMetrics {
           ? 0
           : Number(((this.totalErrors / this.totalRequests) * 100).toFixed(2)),
       dbQueryCount: this.dbQueries,
+      dbErrors: this.dbErrors,
       avgDbLatencyMs:
         this.dbQueries === 0
           ? 0
@@ -110,7 +128,10 @@ export class ServerMetrics {
         totalCache === 0
           ? 100
           : Number(((this.cacheHits / totalCache) * 100).toFixed(1)),
+      snapshotRequests: this.snapshotRequests,
+      snapshot304Count: this.snapshot304Count,
       syncFailures: this.syncFailures,
+      failedMutations: this.syncFailures,
       conflictCount: this.conflictCount,
       memoryRssMb: Number((mem.rss / (1024 * 1024)).toFixed(1)),
       heapUsedMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
