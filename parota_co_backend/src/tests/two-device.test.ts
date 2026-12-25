@@ -479,6 +479,7 @@ async function run() {
       '002_idempotent_mutations.sql',
       '003_scalability_multitenant.sql',
       '004_bill_number_allocation.sql',
+      '005_order_number_sequence.sql',
     ]);
 
     // 16. Simultaneous Category + Product + Billing entity commits
@@ -585,9 +586,205 @@ async function run() {
     assert.ok(latestAfterSim.ok && latestSimJson.snapshot.products.some((p) => p.id === 'prod-2'));
     assert.ok(latestSimJson.snapshot.bills.some((b) => b.id === 'bill-sim-1'));
 
+    // 17. Foreign-key safety with PRAGMA foreign_keys = ON:
+    // (a) removing a category + its product in snapshot commit succeeds (prunes products before categories)
+    await db.execute('PRAGMA foreign_keys = ON');
+    const preFkSnapRes = await fetch(`${baseUrl}/api/sync/snapshot`, {
+      headers: { Authorization: `Bearer ${devA.token}` },
+    });
+    const preFkJson = (await preFkSnapRes.json()) as {
+      snapshot: {
+        revision: number;
+        categories: Array<{ id: string }>;
+        products: Array<{ id: string; categoryId: string }>;
+        [key: string]: unknown;
+      };
+    };
+    const nextFkSnap = structuredClone(preFkJson.snapshot);
+    const fkBaseRev = nextFkSnap.revision;
+    nextFkSnap.revision = fkBaseRev + 1;
+    nextFkSnap.categories = nextFkSnap.categories.filter((c) => c.id !== 'cat-2');
+    nextFkSnap.products = nextFkSnap.products.filter((p) => p.categoryId !== 'cat-2');
+    const fkSnapCommit = await fetch(`${baseUrl}/api/sync/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        snapshot: nextFkSnap,
+        expectedBaseRevision: fkBaseRev,
+        deviceId: 'deviceA',
+        clientMutationId: 'mut-fk-prune-1',
+      }),
+    });
+    assert.equal(fkSnapCommit.status, 200);
+
+    // (b) entity-commit with missing categoryId returns 409 conflict instead of 500 SQLITE_CONSTRAINT
+    const badProdEntity = await fetch(`${baseUrl}/api/sync/entity-commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        deviceId: 'deviceA',
+        clientMutationId: 'mut-fk-missing-cat',
+        mutationType: 'product_add',
+        payload: {
+          product: {
+            id: 'prod-orphan',
+            name: 'Orphan Item',
+            categoryId: 'cat-does-not-exist',
+            price: 10,
+          },
+        },
+      }),
+    });
+    assert.equal(badProdEntity.status, 409);
+
+    // 18. Clearing operational auditLogs in snapshot prunes stale audit_logs rows in DB
+    const auditClearSnap = structuredClone(nextFkSnap);
+    auditClearSnap.revision = nextFkSnap.revision + 1;
+    auditClearSnap.auditLogs = [];
+    const auditClearRes = await fetch(`${baseUrl}/api/sync/commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        snapshot: auditClearSnap,
+        expectedBaseRevision: nextFkSnap.revision,
+        deviceId: 'deviceA',
+        clientMutationId: 'mut-audit-clear-1',
+      }),
+    });
+    assert.equal(auditClearRes.status, 200);
+    const postClearSnap = await fetch(`${baseUrl}/api/sync/snapshot`, {
+      headers: { Authorization: `Bearer ${devB.token}` },
+    });
+    const postClearJson = (await postClearSnap.json()) as {
+      snapshot: { auditLogs: unknown[] };
+    };
+    assert.equal(postClearJson.snapshot.auditLogs.length, 0);
+
+    // 19. Concurrent & provisional #CQ-0001..#CQ-0003 order-number allocation
+    const [o1Res, o2Res] = await Promise.all([
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devA.token}`,
+        },
+        body: JSON.stringify({
+          deviceId: 'deviceA',
+          clientMutationId: 'mut-ord-seq-1',
+          mutationType: 'table_order',
+          payload: {
+            orderBucket: 'active',
+            order: {
+              id: 'ord-seq-1',
+              orderNumber: '#CQ-0001',
+              orderType: 'takeaway',
+              items: [],
+              status: 'pending',
+              createdAt: new Date().toISOString(),
+            },
+          },
+        }),
+      }),
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devB.token}`,
+        },
+        body: JSON.stringify({
+          deviceId: 'deviceB',
+          clientMutationId: 'mut-ord-seq-2',
+          mutationType: 'table_order',
+          payload: {
+            orderBucket: 'active',
+            order: {
+              id: 'ord-seq-2',
+              orderNumber: '#PROV-ORD-DB-0001',
+              orderType: 'takeaway',
+              items: [],
+              status: 'pending',
+              createdAt: new Date().toISOString(),
+            },
+          },
+        }),
+      }),
+    ]);
+    assert.equal(o1Res.status, 200);
+    assert.equal(o2Res.status, 200);
+    const o1Json = (await o1Res.json()) as { orderNumber?: string };
+    const o2Json = (await o2Res.json()) as { orderNumber?: string };
+    assert.ok(o1Json.orderNumber?.startsWith('#CQ-'));
+    assert.ok(o2Json.orderNumber?.startsWith('#CQ-'));
+    assert.notEqual(o1Json.orderNumber, o2Json.orderNumber);
+
+    // 20. Single-method payment (bill.payment set, bill.payments empty) syncs to payments table without duplicates
+    const singlePayBillId = 'bill-single-pay-1';
+    const singlePayId = 'pay-single-pay-1';
+    const singlePayRes = await fetch(`${baseUrl}/api/sync/entity-commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        deviceId: 'deviceA',
+        clientMutationId: 'mut-single-pay-1',
+        mutationType: 'bill_create',
+        payload: {
+          bill: {
+            id: singlePayBillId,
+            billNumber: '#CQ-DA-9001',
+            orderId: 'cart-single-pay-1',
+            orderNumber: '#CQ-DA-9001',
+            orderType: 'takeaway',
+            customer: { name: 'Walk-in', phone: '' },
+            items: [{ productId: 'prod-1', productName: 'Plain Parotta', unitPrice: 40, quantity: 1, gstRate: 0 }],
+            subtotal: 40,
+            discount: 0,
+            taxAmount: 0,
+            cgstAmount: 0,
+            sgstAmount: 0,
+            deliveryCharge: 0,
+            deliveryInstructions: '',
+            total: 40,
+            payment: {
+              id: singlePayId,
+              method: 'upi',
+              amount: 40,
+              status: 'completed',
+              paidAt: new Date().toISOString(),
+            },
+            payments: [],
+            cashierName: 'Staff',
+            createdAt: new Date().toISOString(),
+            status: 'paid',
+            closureStatus: 'closed',
+          },
+        },
+      }),
+    });
+    assert.equal(singlePayRes.status, 200);
+    const payRows = await db.execute({
+      sql: 'SELECT id, bill_id, method, amount, status FROM payments WHERE id = ?',
+      args: [singlePayId],
+    });
+    assert.equal(payRows.rows.length, 1);
+    assert.equal(String(payRows.rows[0].bill_id), singlePayBillId);
+    assert.equal(String(payRows.rows[0].method), 'upi');
+    assert.equal(Number(payRows.rows[0].amount), 40);
+
     wsA.close();
     wsBReconn.close();
-    console.log('ALL 16 TWO-DEVICE, ENTITY-COMMIT, IDEMPOTENCY & MIGRATION TURSO/LIBSQL BACKEND TESTS PASSED!');
+    console.log('ALL 20 TWO-DEVICE, PAYMENT-SYNC, ORDER-SEQ, AUDIT-PRUNE, FK-SAFETY, ENTITY-COMMIT, IDEMPOTENCY & MIGRATION TURSO/LIBSQL BACKEND TESTS PASSED!');
   } finally {
     await server.close();
     db.close();

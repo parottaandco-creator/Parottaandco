@@ -3,6 +3,7 @@ import cors from 'cors';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import jwt from 'jsonwebtoken';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Client } from '@libsql/client';
@@ -61,6 +62,34 @@ export function createPosServer(options: {
   app.use(cors({ origin: corsOrigin }));
   app.use(express.json({ limit: '5mb' }));
 
+  // Lightweight gzip compression for JSON payloads >= 1 KB
+  app.use((req, res, next) => {
+    const accept = String(req.headers['accept-encoding'] ?? '');
+    if (!accept.includes('gzip')) {
+      next();
+      return;
+    }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      const jsonStr = JSON.stringify(body);
+      if (Buffer.byteLength(jsonStr) < 1024) {
+        return origJson(body);
+      }
+      zlib.gzip(jsonStr, (err, compressed) => {
+        if (err || res.headersSent) {
+          if (!res.headersSent) origJson(body);
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Content-Encoding', 'gzip');
+        res.setHeader('Vary', 'Accept-Encoding');
+        res.end(compressed);
+      });
+      return res;
+    }) as Response['json'];
+    next();
+  });
+
   app.use((req, res, next) => {
     const start = process.hrtime.bigint();
     res.on('finish', () => {
@@ -82,7 +111,7 @@ export function createPosServer(options: {
 
   const clients = new Map<
     WebSocket,
-    { deviceId: string; email: string; businessId: string }
+    { deviceId: string; email: string; businessId: string; isAlive: boolean }
   >();
   const businessRooms = new Map<string, Set<WebSocket>>();
   const pendingBroadcasts = new Map<
@@ -93,6 +122,27 @@ export function createPosServer(options: {
       timer: NodeJS.Timeout;
     }
   >();
+
+  // Keep WebSockets alive through Render proxy (~60s idle timeout) and prune dead sockets
+  const heartbeatTimer = setInterval(() => {
+    for (const [ws, info] of clients.entries()) {
+      if (!info.isAlive) {
+        clients.delete(ws);
+        const r = businessRooms.get(info.businessId);
+        if (r) {
+          r.delete(ws);
+          if (r.size === 0) businessRooms.delete(info.businessId);
+        }
+        ws.terminate();
+        continue;
+      }
+      info.isAlive = false;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.ping();
+      }
+    }
+  }, 25_000);
+  heartbeatTimer.unref();
 
   function verifyJwt(token: string): AuthTokenPayload | null {
     try {
@@ -175,7 +225,11 @@ export function createPosServer(options: {
     }
 
     const businessId = payload.businessId || 'parota_co_main';
-    clients.set(ws, { deviceId, email: payload.email, businessId });
+    clients.set(ws, { deviceId, email: payload.email, businessId, isAlive: true });
+    ws.on('pong', () => {
+      const entry = clients.get(ws);
+      if (entry) entry.isAlive = true;
+    });
     let room = businessRooms.get(businessId);
     if (!room) {
       room = new Set<WebSocket>();
@@ -539,6 +593,7 @@ export function createPosServer(options: {
     broadcastRevision,
     close: () =>
       new Promise<void>((resolve) => {
+        clearInterval(heartbeatTimer);
         for (const [bId, pending] of pendingBroadcasts.entries()) {
           clearTimeout(pending.timer);
           flushBroadcast(bId);

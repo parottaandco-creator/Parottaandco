@@ -15,6 +15,7 @@ export interface PosSnapshotPayload {
   bills: Array<Record<string, unknown>>;
   auditLogs: Array<Record<string, unknown>>;
   nextBillSequence: number;
+  nextOrderSequence?: number;
 }
 
 export interface CommitResult {
@@ -28,6 +29,9 @@ export interface CommitResult {
   billNumber?: string;
   provisionalBillNumber?: string;
   numberReassigned?: boolean;
+  orderId?: string;
+  orderNumber?: string;
+  orderNumberReassigned?: boolean;
   latestSnapshot?: PosSnapshotPayload;
 }
 
@@ -84,14 +88,24 @@ async function getTenantMeta(
 ): Promise<Record<string, unknown> | null> {
   try {
     const tRes = await exec.execute({
-      sql: 'SELECT schema_version, revision, next_bill_sequence, settings_json FROM tenant_state WHERE business_id = ?',
+      sql: 'SELECT schema_version, revision, next_bill_sequence, next_order_sequence, settings_json FROM tenant_state WHERE business_id = ?',
       args: [businessId],
     });
     if (tRes.rows.length > 0) {
       return tRes.rows[0] as unknown as Record<string, unknown>;
     }
   } catch {
-    // Fallback if migration 003 has not been applied yet
+    try {
+      const tFallback = await exec.execute({
+        sql: 'SELECT schema_version, revision, next_bill_sequence, settings_json FROM tenant_state WHERE business_id = ?',
+        args: [businessId],
+      });
+      if (tFallback.rows.length > 0) {
+        return tFallback.rows[0] as unknown as Record<string, unknown>;
+      }
+    } catch {
+      // Fallback if migration 003 has not been applied yet
+    }
   }
   if (businessId === 'parota_co_main') {
     const legRes = await exec.execute(
@@ -287,6 +301,7 @@ export async function readFullSnapshot(
     schemaVersion: Number(meta.schema_version ?? 3),
     revision: Number(meta.revision ?? 0),
     nextBillSequence: Number(meta.next_bill_sequence ?? 1001),
+    nextOrderSequence: Number(meta.next_order_sequence ?? 1),
     settings: JSON.parse(String(meta.settings_json || '{}')),
     categories: catRes.rows.map((r) => ({
       id: r.id,
@@ -402,12 +417,13 @@ async function writeSnapshotInsideTx(
   });
 
   stmts.push({
-    sql: `INSERT INTO tenant_state (business_id, schema_version, revision, next_bill_sequence, settings_json, migrated_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
+    sql: `INSERT INTO tenant_state (business_id, schema_version, revision, next_bill_sequence, next_order_sequence, settings_json, migrated_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(business_id) DO UPDATE SET
             schema_version = excluded.schema_version,
             revision = excluded.revision,
             next_bill_sequence = excluded.next_bill_sequence,
+            next_order_sequence = excluded.next_order_sequence,
             settings_json = excluded.settings_json,
             migrated_at = COALESCE(tenant_state.migrated_at, excluded.migrated_at),
             updated_at = excluded.updated_at`,
@@ -416,6 +432,7 @@ async function writeSnapshotInsideTx(
       snapshot.schemaVersion ?? 3,
       snapshot.revision,
       snapshot.nextBillSequence ?? 1001,
+      snapshot.nextOrderSequence ?? 1,
       JSON.stringify(snapshot.settings ?? {}),
       markMigrated ? nowIso : null,
       nowIso,
@@ -444,7 +461,9 @@ async function writeSnapshotInsideTx(
     });
   }
 
-  // Differential upserts + targeted pruning scoped strictly by business_id
+  // Differential upserts + targeted pruning scoped strictly by business_id.
+  // Insert/upsert categories first, then products; prune products BEFORE
+  // categories so ON DELETE RESTRICT on products.category_id never triggers.
   const catIds: string[] = [];
   for (const c of snapshot.categories ?? []) {
     const id = String(c.id);
@@ -468,7 +487,6 @@ async function writeSnapshotInsideTx(
       ],
     });
   }
-  stmts.push(buildPruneMissingRowsStmt('categories', businessId, catIds));
 
   const prodIds: string[] = [];
   for (const p of snapshot.products ?? []) {
@@ -508,6 +526,7 @@ async function writeSnapshotInsideTx(
     });
   }
   stmts.push(buildPruneMissingRowsStmt('products', businessId, prodIds));
+  stmts.push(buildPruneMissingRowsStmt('categories', businessId, catIds));
 
   const tableIds: string[] = [];
   for (const t of snapshot.tables ?? []) {
@@ -667,6 +686,16 @@ async function writeSnapshotInsideTx(
     const bid = String(b.id);
     billIds.push(bid);
     const payments = Array.isArray(b.payments) ? b.payments : [];
+    const singlePayment =
+      b.payment && typeof b.payment === 'object'
+        ? (b.payment as Record<string, unknown>)
+        : null;
+    const paymentRowsToSync =
+      payments.length > 0
+        ? (payments as Array<Record<string, unknown>>)
+        : singlePayment?.id
+          ? [singlePayment]
+          : [];
     stmts.push({
       sql: `INSERT INTO bills (id, business_id, bill_number, order_id, order_number, order_type, table_id, table_label, customer_json, items_json, subtotal, discount, tax_amount, cgst_amount, sgst_amount, delivery_charge, delivery_instructions, total, payment_json, payments_json, cashier_name, created_at, status, closure_status, closed_at, closed_by, edit_history_json, is_printed, whatsapp_status, whatsapp_status_note, whatsapp_updated_at, refund_reason, refunded_at, refunded_by, is_sample_record, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -745,7 +774,7 @@ async function writeSnapshotInsideTx(
       ],
     });
 
-    for (const pm of payments as Array<Record<string, unknown>>) {
+    for (const pm of paymentRowsToSync) {
       if (!pm?.id) continue;
       stmts.push({
         sql: `INSERT OR REPLACE INTO payments (id, business_id, bill_id, method, amount, status, cash_received, change_returned, reference_id, paid_at)
@@ -783,11 +812,14 @@ async function writeSnapshotInsideTx(
   }
   stmts.push(buildPruneMissingRowsStmt('bills', businessId, billIds));
 
+  const auditIds: string[] = [];
   for (const log of (snapshot.auditLogs ?? []).slice(0, 200)) {
+    const lid = String(log.id);
+    auditIds.push(lid);
     stmts.push({
       sql: 'INSERT OR REPLACE INTO audit_logs (id, business_id, timestamp, actor_name, actor_role, action, details) VALUES (?, ?, ?, ?, ?, ?, ?)',
       args: [
-        String(log.id),
+        lid,
         businessId,
         String(log.timestamp ?? nowIso),
         String(log.actorName ?? 'System'),
@@ -797,6 +829,7 @@ async function writeSnapshotInsideTx(
       ],
     });
   }
+  stmts.push(buildPruneMissingRowsStmt('audit_logs', businessId, auditIds));
 
   await executeBatchedStatements(tx, stmts);
 }
@@ -1231,9 +1264,14 @@ export async function commitEntityBillingTransactional(
       }
 
       const nowIso = new Date().toISOString();
+      const tailStmts: InStatement[] = [];
       const metaRow = await getTenantMeta(tx, businessId);
       const currentRev = metaRow ? Number(metaRow.revision ?? 0) : 0;
       const currentSeq = metaRow ? Number(metaRow.next_bill_sequence ?? 1001) : 1001;
+      let currentOrderSeq = metaRow ? Number(metaRow.next_order_sequence ?? 1) : 1;
+      let committedOrderId: string | undefined;
+      let committedOrderNumber: string | undefined;
+      let orderNumberReassigned = false;
 
       // Atomic SQL inventory deduction / restoration (prevents overselling under concurrency)
       for (const [prodId, delta] of Object.entries(stockDeltas)) {
@@ -1267,7 +1305,7 @@ export async function commitEntityBillingTransactional(
           }
         } else {
           const restore = Math.abs(delta);
-          await tx.execute({
+          tailStmts.push({
             sql: `UPDATE products
                   SET stock_quantity = stock_quantity + ?, updated_at = ?
                   WHERE id = ? AND business_id = ?`,
@@ -1310,14 +1348,16 @@ export async function commitEntityBillingTransactional(
       }
 
       if (payload.removeOrderId) {
-        await tx.execute({
-          sql: 'DELETE FROM order_items WHERE order_id = ?',
-          args: [payload.removeOrderId],
-        });
-        await tx.execute({
-          sql: 'DELETE FROM orders WHERE id = ? AND business_id = ?',
-          args: [payload.removeOrderId, businessId],
-        });
+        tailStmts.push(
+          {
+            sql: 'DELETE FROM order_items WHERE order_id = ?',
+            args: [payload.removeOrderId],
+          },
+          {
+            sql: 'DELETE FROM orders WHERE id = ? AND business_id = ?',
+            args: [payload.removeOrderId, businessId],
+          },
+        );
       }
 
       if (payload.order) {
@@ -1325,13 +1365,60 @@ export async function commitEntityBillingTransactional(
         const oid = String(o.id);
         const bucket = payload.orderBucket ?? 'active';
         const items = Array.isArray(o.items) ? o.items : [];
-        await tx.execute({
+        let finalOrderNumber = String(o.orderNumber ?? '').trim();
+
+        const existingOrdRes = await tx.execute({
+          sql: 'SELECT order_number FROM orders WHERE business_id = ? AND id = ? LIMIT 1',
+          args: [businessId, oid],
+        });
+        if (existingOrdRes.rows.length > 0) {
+          finalOrderNumber = String(existingOrdRes.rows[0].order_number ?? finalOrderNumber);
+        } else {
+          const isProvisionalOrder =
+            /^#?PROV-/i.test(finalOrderNumber) || finalOrderNumber.length === 0;
+          let ordCollision = false;
+          if (!isProvisionalOrder) {
+            const colOrd = await tx.execute({
+              sql: 'SELECT id FROM orders WHERE business_id = ? AND order_number = ? LIMIT 1',
+              args: [businessId, finalOrderNumber],
+            });
+            ordCollision = colOrd.rows.length > 0;
+          }
+          if (isProvisionalOrder || ordCollision) {
+            let seqCursor = Math.max(currentOrderSeq, 1);
+            let candidate = `#CQ-${String(seqCursor).padStart(4, '0')}`;
+            for (let guard = 0; guard < 1000; guard++) {
+              const chk = await tx.execute({
+                sql: 'SELECT 1 FROM orders WHERE business_id = ? AND order_number = ? LIMIT 1',
+                args: [businessId, candidate],
+              });
+              if (chk.rows.length === 0) break;
+              seqCursor++;
+              candidate = `#CQ-${String(seqCursor).padStart(4, '0')}`;
+            }
+            finalOrderNumber = candidate;
+            orderNumberReassigned = true;
+            currentOrderSeq = seqCursor + 1;
+          } else {
+            const m = finalOrderNumber.match(/^#CQ-(\d+)$/);
+            if (m) {
+              const parsed = Number(m[1]);
+              if (Number.isFinite(parsed) && parsed >= currentOrderSeq) {
+                currentOrderSeq = parsed + 1;
+              }
+            }
+          }
+        }
+        committedOrderId = oid;
+        committedOrderNumber = finalOrderNumber;
+
+        tailStmts.push({
           sql: `INSERT INTO orders (id, business_id, bucket, order_number, order_type, table_id, table_label, customer_json, items_json, discount, delivery_charge, delivery_instructions, delivery_status, payment_status, payment_method, bill_id, gst_enabled, status, cancellation_reason, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   business_id = excluded.business_id,
                   bucket = excluded.bucket,
-                  order_number = excluded.order_number,
+                  order_number = orders.order_number,
                   order_type = excluded.order_type,
                   table_id = excluded.table_id,
                   table_label = excluded.table_label,
@@ -1352,7 +1439,7 @@ export async function commitEntityBillingTransactional(
             oid,
             businessId,
             bucket,
-            String(o.orderNumber ?? ''),
+            finalOrderNumber,
             String(o.orderType ?? 'dineIn'),
             o.tableId ? String(o.tableId) : null,
             o.tableLabel ? String(o.tableLabel) : null,
@@ -1372,12 +1459,12 @@ export async function commitEntityBillingTransactional(
             nowIso,
           ],
         });
-        await tx.execute({
+        tailStmts.push({
           sql: 'DELETE FROM order_items WHERE order_id = ?',
           args: [oid],
         });
         for (const it of items as Array<Record<string, unknown>>) {
-          await tx.execute({
+          tailStmts.push({
             sql: `INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, gst_rate)
                   VALUES (?, ?, ?, ?, ?, ?)`,
             args: [
@@ -1392,7 +1479,32 @@ export async function commitEntityBillingTransactional(
         }
       }
 
+      if (payload.removeProductId) {
+        await tx.execute({
+          sql: 'DELETE FROM products WHERE id = ? AND business_id = ?',
+          args: [payload.removeProductId, businessId],
+        });
+      }
+
       if (payload.removeCategoryId) {
+        const remainingChildren = await tx.execute({
+          sql: 'SELECT id FROM products WHERE business_id = ? AND category_id = ? LIMIT 1',
+          args: [businessId, payload.removeCategoryId],
+        });
+        if (remainingChildren.rows.length > 0) {
+          await tx.rollback();
+          const latest = await readFullSnapshot(db, businessId, {
+            useCache: false,
+          });
+          return {
+            ok: false,
+            conflict: true,
+            revision: currentRev,
+            latestSnapshot: latest ?? undefined,
+            error:
+              'Category still has products. Remove or reassign products first.',
+          };
+        }
         await tx.execute({
           sql: 'DELETE FROM categories WHERE id = ? AND business_id = ?',
           args: [payload.removeCategoryId, businessId],
@@ -1421,15 +1533,27 @@ export async function commitEntityBillingTransactional(
         });
       }
 
-      if (payload.removeProductId) {
-        await tx.execute({
-          sql: 'DELETE FROM products WHERE id = ? AND business_id = ?',
-          args: [payload.removeProductId, businessId],
-        });
-      }
-
       if (payload.product) {
         const p = payload.product;
+        const catId = String(p.categoryId ?? '');
+        const catExists = await tx.execute({
+          sql: 'SELECT 1 FROM categories WHERE id = ? AND business_id = ? LIMIT 1',
+          args: [catId, businessId],
+        });
+        if (catExists.rows.length === 0) {
+          await tx.rollback();
+          const latest = await readFullSnapshot(db, businessId, {
+            useCache: false,
+          });
+          return {
+            ok: false,
+            conflict: true,
+            revision: currentRev,
+            latestSnapshot: latest ?? undefined,
+            error:
+              'Referenced category does not exist in cloud. Syncing latest catalogue.',
+          };
+        }
         await tx.execute({
           sql: `INSERT INTO products (id, business_id, name, category_id, price, is_available, is_veg, icon_key, gst_rate, track_inventory, stock_quantity, low_stock_threshold, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1605,7 +1729,17 @@ export async function commitEntityBillingTransactional(
         committedProvisionalNumber = provisionalBillNumber ?? undefined;
 
         const payments = Array.isArray(b.payments) ? b.payments : [];
-        await tx.execute({
+    const singlePayment =
+      b.payment && typeof b.payment === 'object'
+        ? (b.payment as Record<string, unknown>)
+        : null;
+    const paymentRowsToSync =
+      payments.length > 0
+        ? (payments as Array<Record<string, unknown>>)
+        : singlePayment?.id
+          ? [singlePayment]
+          : [];
+        tailStmts.push({
           sql: `INSERT INTO bills (id, business_id, bill_number, client_transaction_id, provisional_bill_number, order_id, order_number, order_type, table_id, table_label, customer_json, items_json, subtotal, discount, tax_amount, cgst_amount, sgst_amount, delivery_charge, delivery_instructions, total, payment_json, payments_json, cashier_name, created_at, status, closure_status, closed_at, closed_by, edit_history_json, is_printed, whatsapp_status, whatsapp_status_note, whatsapp_updated_at, refund_reason, refunded_at, refunded_by, is_sample_record, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
@@ -1687,9 +1821,9 @@ export async function commitEntityBillingTransactional(
           ],
         });
 
-        for (const pm of payments as Array<Record<string, unknown>>) {
+        for (const pm of paymentRowsToSync) {
           if (!pm?.id) continue;
-          await tx.execute({
+          tailStmts.push({
             sql: `INSERT OR REPLACE INTO payments (id, business_id, bill_id, method, amount, status, cash_received, change_returned, reference_id, paid_at)
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             args: [
@@ -1708,7 +1842,7 @@ export async function commitEntityBillingTransactional(
         }
 
         if (b.status === 'refunded') {
-          await tx.execute({
+          tailStmts.push({
             sql: `INSERT OR REPLACE INTO refunds (id, business_id, bill_id, amount, reason, refunded_by, refunded_at)
                   VALUES (?, ?, ?, ?, ?, ?, ?)`,
             args: [
@@ -1726,7 +1860,7 @@ export async function commitEntityBillingTransactional(
 
       if (payload.auditLog) {
         const log = payload.auditLog;
-        await tx.execute({
+        tailStmts.push({
           sql: 'INSERT OR REPLACE INTO audit_logs (id, business_id, timestamp, actor_name, actor_role, action, details) VALUES (?, ?, ?, ?, ?, ?, ?)',
           args: [
             String(log.id),
@@ -1743,21 +1877,26 @@ export async function commitEntityBillingTransactional(
       const nextRev = currentRev + 1;
       const nextSeq = allocatedNextSeq;
 
-      await tx.execute({
-        sql: `INSERT INTO tenant_state (business_id, schema_version, revision, next_bill_sequence, settings_json, updated_at)
-              VALUES (?, 3, ?, ?, '{}', ?)
+      tailStmts.push({
+        sql: `INSERT INTO tenant_state (business_id, schema_version, revision, next_bill_sequence, next_order_sequence, settings_json, updated_at)
+              VALUES (?, 3, ?, ?, ?, '{}', ?)
               ON CONFLICT(business_id) DO UPDATE SET
                 revision = excluded.revision,
                 next_bill_sequence = excluded.next_bill_sequence,
+                next_order_sequence = excluded.next_order_sequence,
                 updated_at = excluded.updated_at`,
-        args: [businessId, nextRev, nextSeq, nowIso],
+        args: [businessId, nextRev, nextSeq, currentOrderSeq, nowIso],
       });
 
       if (businessId === 'parota_co_main') {
-        await tx.execute({
+        tailStmts.push({
           sql: `UPDATE business_settings SET revision = ?, next_bill_sequence = ?, updated_at = ? WHERE id = 1`,
           args: [nextRev, nextSeq, nowIso],
         });
+      }
+
+      if (tailStmts.length > 0) {
+        await executeBatchedStatements(tx, tailStmts);
       }
 
       if (clientMutationId) {
@@ -1793,8 +1932,15 @@ export async function commitEntityBillingTransactional(
         billNumber: committedBillNumber,
         provisionalBillNumber: committedProvisionalNumber,
         numberReassigned,
+        orderId: committedOrderId,
+        orderNumber: committedOrderNumber,
+        orderNumberReassigned,
       };
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[SYNC_ERR] op=entity_commit businessId=${businessId} mutId=${clientMutationId ?? 'none'} err=${msg}`,
+      );
       try {
         await tx.rollback();
       } catch {
@@ -1803,7 +1949,7 @@ export async function commitEntityBillingTransactional(
       return {
         ok: false,
         revision: 0,
-        error: err instanceof Error ? err.message : String(err),
+        error: msg,
       };
     }
   });

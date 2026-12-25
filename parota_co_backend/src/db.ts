@@ -27,9 +27,11 @@ export function createTursoClient(options?: {
 
 export async function configureDbPragmas(db: Client): Promise<void> {
   try {
-    await db.execute('PRAGMA journal_mode = WAL');
-    await db.execute('PRAGMA synchronous = NORMAL');
-    await db.execute('PRAGMA busy_timeout = 5000');
+    await Promise.all([
+      db.execute('PRAGMA journal_mode = WAL'),
+      db.execute('PRAGMA synchronous = NORMAL'),
+      db.execute('PRAGMA busy_timeout = 5000'),
+    ]);
   } catch {
     // Remote Turso HTTP connections manage WAL/concurrency server-side.
   }
@@ -75,23 +77,26 @@ export async function runMigrations(db: Client): Promise<void> {
     .filter((f) => f.endsWith('.sql'))
     .sort();
 
-  const existingTablesRes = await db.execute(
-    "SELECT name FROM sqlite_master WHERE type = 'table'",
-  );
-  const existingTables = new Set(
-    existingTablesRes.rows.map((r) => String(r.name)),
-  );
+  const appliedRes = await db.execute('SELECT id FROM schema_migrations');
+  const appliedSet = new Set(appliedRes.rows.map((r) => String(r.id)));
 
-  for (const file of files) {
-    const applied = await db.execute({
-      sql: 'SELECT 1 FROM schema_migrations WHERE id = ?',
-      args: [file],
-    });
-    if (applied.rows.length > 0) continue;
+  const pendingFiles = files.filter((f) => !appliedSet.has(f));
+  if (pendingFiles.length === 0) return;
 
+  let existingTables: Set<string> | null = null;
+  if (!appliedSet.has('001_initial_schema.sql')) {
+    const existingTablesRes = await db.execute(
+      "SELECT name FROM sqlite_master WHERE type = 'table'",
+    );
+    existingTables = new Set(
+      existingTablesRes.rows.map((r) => String(r.name)),
+    );
+  }
+
+  for (const file of pendingFiles) {
     // Safe adoption check for pre-tracker 001_initial_schema.sql
-    if (file === '001_initial_schema.sql') {
-      const present = EXPECTED_001_TABLES.filter((t) => existingTables.has(t));
+    if (file === '001_initial_schema.sql' && existingTables) {
+      const present = EXPECTED_001_TABLES.filter((t) => existingTables!.has(t));
       if (present.length === EXPECTED_001_TABLES.length) {
         await db.execute({
           sql: 'INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)',
@@ -101,7 +106,7 @@ export async function runMigrations(db: Client): Promise<void> {
       }
       if (present.length > 0) {
         const missing = EXPECTED_001_TABLES.filter(
-          (t) => !existingTables.has(t),
+          (t) => !existingTables!.has(t),
         );
         throw new Error(
           `Ambiguous migration state for 001_initial_schema.sql: found [${present.join(', ')}] but missing [${missing.join(', ')}].`,
