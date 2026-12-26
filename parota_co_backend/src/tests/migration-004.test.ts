@@ -154,6 +154,7 @@ async function run(): Promise<void> {
       '003_scalability_multitenant.sql',
       '004_bill_number_allocation.sql',
       '005_order_number_sequence.sql',
+      '006_expenses.sql',
     ]);
     assert.equal((await db.execute('SELECT COUNT(*) AS c FROM payments')).rows[0].c, 3);
     assert.equal((await db.execute('SELECT COUNT(*) AS c FROM refunds')).rows[0].c, 1);

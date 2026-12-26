@@ -14,6 +14,7 @@ export interface PosSnapshotPayload {
   cancelledOrders: Array<Record<string, unknown>>;
   bills: Array<Record<string, unknown>>;
   auditLogs: Array<Record<string, unknown>>;
+  expenses?: Array<Record<string, unknown>>;
   nextBillSequence: number;
   nextOrderSequence?: number;
 }
@@ -236,6 +237,7 @@ export async function readFullSnapshot(
     ordRes,
     billRes,
     logRes,
+    expRes,
   ] = await Promise.all([
     exec.execute({
       sql: 'SELECT * FROM categories WHERE business_id = ? ORDER BY sort_order ASC, name ASC',
@@ -263,6 +265,10 @@ export async function readFullSnapshot(
     }),
     exec.execute({
       sql: 'SELECT * FROM audit_logs WHERE business_id = ? ORDER BY timestamp DESC LIMIT 200',
+      args: [businessId],
+    }),
+    exec.execute({
+      sql: 'SELECT * FROM expenses WHERE business_id = ? ORDER BY expense_date DESC, created_at DESC',
       args: [businessId],
     }),
   ]);
@@ -355,6 +361,19 @@ export async function readFullSnapshot(
       actorRole: String(r.actor_role),
       action: String(r.action),
       details: String(r.details),
+    })),
+    expenses: expRes.rows.map((r) => ({
+      id: r.id,
+      businessId: String(r.business_id ?? businessId),
+      title: String(r.title ?? ''),
+      category: String(r.category ?? 'Other'),
+      amount: Number(r.amount ?? 0),
+      expenseDate: String(r.expense_date),
+      paymentMethod: String(r.payment_method ?? 'cash'),
+      notes: String(r.notes ?? ''),
+      clientMutationId: r.client_mutation_id ? String(r.client_mutation_id) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
     })),
   };
 }
@@ -832,6 +851,40 @@ async function writeSnapshotInsideTx(
   }
   stmts.push(buildPruneMissingRowsStmt('audit_logs', businessId, auditIds));
 
+  const expenseIds: string[] = [];
+  for (const exp of snapshot.expenses ?? []) {
+    const eid = String(exp.id);
+    expenseIds.push(eid);
+    stmts.push({
+      sql: `INSERT INTO expenses (id, business_id, title, category, amount, expense_date, payment_method, notes, client_mutation_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              business_id = excluded.business_id,
+              title = excluded.title,
+              category = excluded.category,
+              amount = excluded.amount,
+              expense_date = excluded.expense_date,
+              payment_method = excluded.payment_method,
+              notes = excluded.notes,
+              client_mutation_id = COALESCE(excluded.client_mutation_id, expenses.client_mutation_id),
+              updated_at = excluded.updated_at`,
+      args: [
+        eid,
+        businessId,
+        String(exp.title ?? ''),
+        String(exp.category ?? 'Other'),
+        Number(exp.amount ?? 0),
+        String(exp.expenseDate ?? nowIso),
+        String(exp.paymentMethod ?? 'cash'),
+        String(exp.notes ?? ''),
+        exp.clientMutationId ? String(exp.clientMutationId) : null,
+        String(exp.createdAt ?? nowIso),
+        String(exp.updatedAt ?? nowIso),
+      ],
+    });
+  }
+  stmts.push(buildPruneMissingRowsStmt('expenses', businessId, expenseIds));
+
   await executeBatchedStatements(tx, stmts);
 }
 
@@ -910,6 +963,7 @@ export function computeMutationPayloadHash(
     cancelledOrders: snapshot.cancelledOrders,
     bills: snapshot.bills,
     auditLogs: snapshot.auditLogs,
+    expenses: snapshot.expenses ?? [],
     stockDeltas,
   });
   return crypto
@@ -1138,6 +1192,8 @@ export interface EntityCommitPayload {
   removeCategoryId?: string;
   product?: Record<string, unknown>;
   removeProductId?: string;
+  expense?: Record<string, unknown>;
+  removeExpenseId?: string;
   tableUpdate?: {
     id: string;
     status: string;
@@ -1498,6 +1554,57 @@ export async function commitEntityBillingTransactional(
         await tx.execute({
           sql: 'DELETE FROM products WHERE id = ? AND business_id = ?',
           args: [payload.removeProductId, businessId],
+        });
+      }
+
+      if (payload.removeExpenseId) {
+        await tx.execute({
+          sql: 'DELETE FROM expenses WHERE id = ? AND business_id = ?',
+          args: [payload.removeExpenseId, businessId],
+        });
+      }
+
+      if (payload.expense) {
+        const exp = payload.expense;
+        const expId = String(exp.id ?? '').trim();
+        const title = String(exp.title ?? '').trim();
+        const category = String(exp.category ?? 'Other').trim() || 'Other';
+        const amount = Number(exp.amount ?? 0);
+        const paymentMethod = String(exp.paymentMethod ?? 'cash').trim().toLowerCase();
+        if (!expId || !title || !Number.isFinite(amount) || amount <= 0 || !['cash', 'upi'].includes(paymentMethod)) {
+          await tx.rollback();
+          return {
+            ok: false,
+            revision: currentRev,
+            error: 'Invalid expense payload.',
+          };
+        }
+        await tx.execute({
+          sql: `INSERT INTO expenses (id, business_id, title, category, amount, expense_date, payment_method, notes, client_mutation_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  business_id = excluded.business_id,
+                  title = excluded.title,
+                  category = excluded.category,
+                  amount = excluded.amount,
+                  expense_date = excluded.expense_date,
+                  payment_method = excluded.payment_method,
+                  notes = excluded.notes,
+                  client_mutation_id = COALESCE(excluded.client_mutation_id, expenses.client_mutation_id),
+                  updated_at = excluded.updated_at`,
+          args: [
+            expId,
+            businessId,
+            title,
+            category,
+            Number(amount.toFixed(2)),
+            String(exp.expenseDate ?? nowIso),
+            paymentMethod,
+            String(exp.notes ?? ''),
+            clientMutationId ?? (exp.clientMutationId ? String(exp.clientMutationId) : null),
+            String(exp.createdAt ?? nowIso),
+            String(exp.updatedAt ?? nowIso),
+          ],
         });
       }
 

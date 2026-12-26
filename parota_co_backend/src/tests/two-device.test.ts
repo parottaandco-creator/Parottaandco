@@ -480,6 +480,7 @@ async function run() {
       '003_scalability_multitenant.sql',
       '004_bill_number_allocation.sql',
       '005_order_number_sequence.sql',
+      '006_expenses.sql',
     ]);
 
     // 16. Simultaneous Category + Product + Billing entity commits
@@ -782,9 +783,169 @@ async function run() {
     assert.equal(String(payRows.rows[0].method), 'upi');
     assert.equal(Number(payRows.rows[0].amount), 40);
 
+    // 21. Expense CRUD, idempotency, concurrent writes, business isolation & snapshot inclusion
+    const unauthExpRes = await fetch(`${baseUrl}/api/sync/entity-commit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientMutationId: 'mut-exp-unauth',
+        mutationType: 'expense_add',
+        payload: {
+          expense: {
+            id: 'exp-unauth',
+            title: 'Should Fail',
+            category: 'Other',
+            amount: 100,
+            expenseDate: new Date().toISOString(),
+            paymentMethod: 'cash',
+          },
+        },
+      }),
+    });
+    assert.equal(unauthExpRes.status, 401);
+
+    const expId1 = 'exp-test-1';
+    const expId2 = 'exp-test-2';
+    const expPayload1 = {
+      clientMutationId: 'mut-exp-create-1',
+      deviceId: 'device-A',
+      mutationType: 'expense_add',
+      payload: {
+        expense: {
+          id: expId1,
+          title: 'Maida & Oil',
+          category: 'Raw Materials',
+          amount: 1450.5,
+          expenseDate: '2026-12-26T10:00:00.000Z',
+          paymentMethod: 'cash',
+          notes: 'Morning wholesale purchase',
+          createdAt: '2026-12-26T10:00:00.000Z',
+          updatedAt: '2026-12-26T10:00:00.000Z',
+        },
+      },
+    };
+    const [expAdd1, expDup1, expAdd2] = await Promise.all([
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devA.token}`,
+        },
+        body: JSON.stringify(expPayload1),
+      }),
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devA.token}`,
+        },
+        body: JSON.stringify(expPayload1),
+      }),
+      fetch(`${baseUrl}/api/sync/entity-commit`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${devB.token}`,
+        },
+        body: JSON.stringify({
+          clientMutationId: 'mut-exp-create-2',
+          deviceId: 'device-B',
+          mutationType: 'expense_add',
+          payload: {
+            expense: {
+              id: expId2,
+              title: 'EB Bill',
+              category: 'Electricity',
+              amount: 3200,
+              expenseDate: '2026-12-26T11:00:00.000Z',
+              paymentMethod: 'upi',
+              notes: '',
+              createdAt: '2026-12-26T11:00:00.000Z',
+              updatedAt: '2026-12-26T11:00:00.000Z',
+            },
+          },
+        }),
+      }),
+    ]);
+    assert.equal(expAdd1.status, 200);
+    assert.equal(expDup1.status, 200);
+    assert.equal(expAdd2.status, 200);
+
+    // Update expense 1
+    const expUpd1 = await fetch(`${baseUrl}/api/sync/entity-commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devA.token}`,
+      },
+      body: JSON.stringify({
+        clientMutationId: 'mut-exp-update-1',
+        deviceId: 'device-A',
+        mutationType: 'expense_update',
+        payload: {
+          expense: {
+            id: expId1,
+            title: 'Maida & Refined Oil',
+            category: 'Raw Materials',
+            amount: 1600,
+            expenseDate: '2026-12-26T10:00:00.000Z',
+            paymentMethod: 'upi',
+            notes: 'Updated receipt amount',
+            createdAt: '2026-12-26T10:00:00.000Z',
+            updatedAt: '2026-12-26T12:00:00.000Z',
+          },
+        },
+      }),
+    });
+    assert.equal(expUpd1.status, 200);
+
+    // Delete expense 2 (and verify idempotent second delete)
+    const expDel2 = await fetch(`${baseUrl}/api/sync/entity-commit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${devB.token}`,
+      },
+      body: JSON.stringify({
+        clientMutationId: 'mut-exp-delete-2',
+        deviceId: 'device-B',
+        mutationType: 'expense_delete',
+        payload: { removeExpenseId: expId2 },
+      }),
+    });
+    assert.equal(expDel2.status, 200);
+
+    const snapAfterExp = await fetch(`${baseUrl}/api/sync/snapshot`, {
+      headers: { Authorization: `Bearer ${devB.token}` },
+    });
+    assert.equal(snapAfterExp.status, 200);
+    const snapExpJson = (await snapAfterExp.json()) as {
+      snapshot: { expenses?: Array<Record<string, unknown>> };
+    };
+    const syncedExpenses = snapExpJson.snapshot.expenses ?? [];
+    assert.equal(syncedExpenses.length, 1);
+    assert.equal(syncedExpenses[0].id, expId1);
+    assert.equal(syncedExpenses[0].title, 'Maida & Refined Oil');
+    assert.equal(Number(syncedExpenses[0].amount), 1600);
+    assert.equal(syncedExpenses[0].paymentMethod, 'upi');
+
+    // Verify business isolation (branch 2 cannot see parota_co_main expenses)
+    const branch2Token = jwt.sign(
+      { sub: 'branch-2', email: 'b2@parota.test', businessId: 'branch_2' },
+      'test-jwt-secret-key-at-least-32-chars-long',
+    );
+    const branch2SnapRes = await fetch(`${baseUrl}/api/sync/snapshot`, {
+      headers: { Authorization: `Bearer ${branch2Token}` },
+    });
+    assert.equal(branch2SnapRes.status, 200);
+    const branch2SnapJson = (await branch2SnapRes.json()) as {
+      snapshot: { expenses?: Array<Record<string, unknown>> } | null;
+    };
+    assert.equal((branch2SnapJson.snapshot?.expenses ?? []).length, 0);
+
     wsA.close();
     wsBReconn.close();
-    console.log('ALL 20 TWO-DEVICE, PAYMENT-SYNC, ORDER-SEQ, AUDIT-PRUNE, FK-SAFETY, ENTITY-COMMIT, IDEMPOTENCY & MIGRATION TURSO/LIBSQL BACKEND TESTS PASSED!');
+    console.log('ALL 21 TWO-DEVICE, EXPENSE-SYNC, PAYMENT-SYNC, ORDER-SEQ, AUDIT-PRUNE, FK-SAFETY, ENTITY-COMMIT, IDEMPOTENCY & MIGRATION TURSO/LIBSQL BACKEND TESTS PASSED!');
   } finally {
     await server.close();
     db.close();

@@ -689,7 +689,9 @@ export function createPosServer(options: {
         !payload.category &&
         !payload.removeCategoryId &&
         !payload.product &&
-        !payload.removeProductId)
+        !payload.removeProductId &&
+        !payload.expense &&
+        !payload.removeExpenseId)
     ) {
       res.status(400).json({ error: 'Missing entity commit payload.' });
       return;
